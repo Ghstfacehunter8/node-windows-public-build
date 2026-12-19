@@ -72,7 +72,7 @@ jobs:
           original = target.read_bytes()
           if sha(original) != 'a712502b4bc71ad994e1c639fcba386ac1748ab8dcb693038d0203dbdbfe107a': raise RuntimeError('Unexpected pipe preimage')
           patch = Path('upstream.patch').read_bytes()
-          blocks = [b for b in patch.split(b'\ndiff --git ') if b.startswith(b'a/src/win/pipe.c b/src/win/pipe.c\n')]
+          blocks = [b for b in re.split(br'(?<=\n)diff --git ', patch) if b.startswith(b'a/src/win/pipe.c b/src/win/pipe.c\n')]
           if len(blocks) != 1: raise RuntimeError('Unexpected runtime change')
           hunks = re.split(br'\n@@ [^\n]+ @@[^\n]*\n', blocks[0])
           if len(hunks) != 2: raise RuntimeError('Expected one hunk')
