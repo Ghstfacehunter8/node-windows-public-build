@@ -1,0 +1,103 @@
+name: Build pinned Node Windows QA binary
+on: workflow_dispatch
+permissions: {}
+concurrency: node-x64-qa-build
+jobs:
+  build:
+    if: github.event.repository.visibility == 'public'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14.11'
+          architecture: x64
+      - name: Verify inputs and compile
+        shell: pwsh
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $base = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          $vswhere = Join-Path $base 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -version '[17.14,18)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Llvm.Clang Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset -property installationPath
+          if (-not $vs -or -not (Test-Path -LiteralPath (Join-Path $base 'Windows Kits\10\Include'))) { throw 'Required VS 2022 C++, LLVM, or Windows SDK unavailable' }
+          $rust = (& rustc -vV | Out-String).Trim()
+          if ($rust -notmatch 'host: x86_64-pc-windows-msvc') { throw 'MSVC Rust x64 required' }
+          cargo --version
+          $dir = Join-Path $env:RUNNER_TEMP 'n2615'
+          if ([IO.DriveInfo]::new((Split-Path -Qualifier $dir)).AvailableFreeSpace -lt 10GB) { throw 'Less than 10 GiB free' }
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Set-Location -LiteralPath $dir
+          if (-not (Get-Command nasm.exe -ErrorAction SilentlyContinue)) {
+            $nasmInstaller = Join-Path $dir 'nasm-build-prerequisite.exe'
+            curl.exe -fsSL --proto '=https' --proto-redir '=https' --max-time 120 -o $nasmInstaller https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-installer-x64.exe
+            if ((Get-FileHash -LiteralPath $nasmInstaller).Hash -ine '657E1252676CFB26A008835C20A760F731C8E0414469A4ED0F83F0FB059CDD35') { throw 'NASM installer digest mismatch' }
+            $nasmDir = Join-Path $dir 'nasm'
+            $process = Start-Process -FilePath $nasmInstaller -ArgumentList @('/S',"/D=$nasmDir") -WindowStyle Hidden -Wait -PassThru
+            if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $nasmDir 'nasm.exe'))) { throw 'NASM setup failed on disposable runner' }
+            $env:Path = "$nasmDir;$env:Path"
+          }
+          $nasm = (& nasm -v | Out-String).Trim()
+
+          $srcPin = 'b41e7fba2d7ecb25d3a6155bb6a4308023ac1df783e05ae078d3e24340235f4b'
+          $fixPin = '69c9776d5d93346620e71019ad8931e949427d06d4dca1213f3f517af9027327'
+          curl.exe -fsSL --proto '=https' --proto-redir '=https' --max-time 180 -o node.tar.xz https://nodejs.org/dist/v26.15.0/node-v26.15.0.tar.xz
+          curl.exe -fsSL --proto '=https' --proto-redir '=https' --max-time 60 -o upstream.patch https://github.com/libuv/libuv/commit/2cadaa40167050baf7c6905ac897e6fb57afb2c6.patch
+          if ((Get-FileHash -LiteralPath node.tar.xz).Hash -ine $srcPin -or (Get-FileHash -LiteralPath upstream.patch).Hash -ine $fixPin) { throw 'Input digest mismatch' }
+          @'
+          from pathlib import Path
+          import hashlib, re, tarfile
+          sha = lambda b: hashlib.sha256(b).hexdigest()
+          top = 'node-v26.15.0'
+          with tarfile.open('node.tar.xz', 'r:xz') as src:
+              members = src.getmembers()
+              if len(members) != 42985 or len({m.name.casefold() for m in members}) != 42985: raise RuntimeError('Archive inventory mismatch')
+              if any(not (m.isfile() or m.isdir()) or not (m.name == top or m.name.startswith(top+'/')) or '..' in m.name.split('/') or '\\' in m.name for m in members): raise RuntimeError('Unexpected archive path/type')
+              src.extractall(path='.', members=members, filter='data')
+          root = Path(top)
+          target = root / 'deps/uv/src/win/pipe.c'
+          original = target.read_bytes()
+          if sha(original) != 'a712502b4bc71ad994e1c639fcba386ac1748ab8dcb693038d0203dbdbfe107a': raise RuntimeError('Unexpected pipe preimage')
+          patch = Path('upstream.patch').read_bytes()
+          blocks = [b for b in patch.split(b'\ndiff --git ') if b.startswith(b'a/src/win/pipe.c b/src/win/pipe.c\n')]
+          if len(blocks) != 1: raise RuntimeError('Unexpected runtime change')
+          hunks = re.split(br'\n@@ [^\n]+ @@[^\n]*\n', blocks[0])
+          if len(hunks) != 2: raise RuntimeError('Expected one hunk')
+          lines = [line for line in hunks[1].splitlines(keepends=True) if line[:1] in (b' ', b'+', b'-')]
+          old = b''.join(l[1:] for l in lines if l[:1] != b'+')
+          new = b''.join(l[1:] for l in lines if l[:1] != b'-')
+          if len(old.splitlines()) != 8 or len(new.splitlines()) != 42 or original.count(old) != 1: raise RuntimeError('Hunk mismatch')
+          changed = original.replace(old, new, 1)
+          if sha(changed) != '6375fa10b714e4e0e0b76fa58e33e936e1ad3d70ddf5b44b325baf2ee20aafb0': raise RuntimeError('Unexpected pipe postimage')
+          target.write_bytes(changed)
+          with tarfile.open('node.tar.xz', 'r|xz') as src:
+              expected = {}
+              for m in src:
+                  if m.isfile():
+                      pin = sha(src.extractfile(m).read())
+                      expected[m.name] = pin
+                      if m.name != target.as_posix() and sha(Path(m.name).read_bytes()) != pin: raise RuntimeError('Source mismatch: '+m.name)
+          if len(expected) != 38686 or set(expected) != {p.as_posix() for p in root.rglob('*') if p.is_file()}: raise RuntimeError('Unexpected leaf roster')
+          '@ | Set-Content -LiteralPath verify-source.py -Encoding utf8
+          python verify-source.py
+          Set-Location -LiteralPath (Join-Path $dir 'node-v26.15.0')
+          cmd /d /c 'vcbuild.bat x64 vs2022 no-cctest'
+          if (-not (Test-Path -LiteralPath 'Release\node.exe')) { throw 'No build output' }
+          $exe = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'Release\node.exe').Path)
+          $off = [BitConverter]::ToInt32($exe,60)
+          if ([BitConverter]::ToUInt16($exe,0) -ne 0x5A4D -or $off -lt 64 -or $off -gt ($exe.Length-24) -or [BitConverter]::ToUInt32($exe,$off) -ne 0x4550 -or [BitConverter]::ToUInt16($exe,$off+4) -ne 0x8664) { throw 'Expected AMD64 PE' }
+          $out = Join-Path $env:RUNNER_TEMP 'node-qa-output'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          Copy-Item -LiteralPath 'Release\node.exe' -Destination (Join-Path $out 'node.exe')
+          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $out 'NODE-LICENSE')
+          Copy-Item -LiteralPath 'deps\uv\LICENSE' -Destination (Join-Path $out 'LIBUV-LICENSE')
+          $files = Get-ChildItem -LiteralPath $out -File | ForEach-Object { @{file=$_.Name;bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()} }
+          @{runId=$env:GITHUB_RUN_ID;workflowCommit=$env:GITHUB_SHA;nodeSrc=$srcPin;upstreamPatch=$fixPin;build='vcbuild.bat x64 vs2022 no-cctest';visualStudio=$vs;python=(& python --version | Out-String).Trim();rust=$rust;nasm=$nasm;classification='Unsigned QA candidate, not official Node or release evidence';files=@($files)} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $out 'PROVENANCE.json') -Encoding utf8
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: node-v26.15.0-windows-x64-qa
+          path: ${{ runner.temp }}/node-qa-output/
+          retention-days: 1
+          if-no-files-found: error
